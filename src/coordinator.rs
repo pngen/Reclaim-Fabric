@@ -1701,44 +1701,60 @@ impl Coordinator {
         })?;
 
         // Move the object toward RECLAIM_PENDING through legal transitions.
+        // Nothing physical happens before PHYSICAL_STARTED, so a failure in
+        // any step up to that point rolls the reservation back instead of
+        // leaving the object RECLAIM_PENDING behind an open reservation.
         let mut current = prior_obj.clone();
         if current.lifecycle_state != LifecycleState::ReclaimPending {
-            if matches!(
-                current.lifecycle_state,
-                LifecycleState::Hot
-                    | LifecycleState::Warm
-                    | LifecycleState::Cold
-                    | LifecycleState::Compressed
-            ) {
-                current = self.apply_transition(
-                    &current,
-                    LifecycleState::Recomputable,
+            let pending = (|| {
+                let mut pending = prior_obj.clone();
+                if matches!(
+                    pending.lifecycle_state,
+                    LifecycleState::Hot
+                        | LifecycleState::Warm
+                        | LifecycleState::Cold
+                        | LifecycleState::Compressed
+                ) {
+                    pending = self.apply_transition(
+                        &pending,
+                        LifecycleState::Recomputable,
+                        &req.actor,
+                        "RECLAIM_STEP_RECOMPUTABLE",
+                        Some(&decision.decision.policy_id),
+                        Some(report.attempt_id),
+                    )?;
+                }
+                self.apply_transition(
+                    &pending,
+                    LifecycleState::ReclaimPending,
                     &req.actor,
-                    "RECLAIM_STEP_RECOMPUTABLE",
+                    "RECLAIM_RESERVED",
                     Some(&decision.decision.policy_id),
                     Some(report.attempt_id),
-                )?;
-            }
-            current = self.apply_transition(
-                &current,
-                LifecycleState::ReclaimPending,
-                &req.actor,
-                "RECLAIM_RESERVED",
-                Some(&decision.decision.policy_id),
-                Some(report.attempt_id),
-            )?;
+                )
+            })();
+            current = match pending {
+                Ok(pending) => pending,
+                Err(e) => {
+                    self.abort_reclaim(&report, &prior_obj, &e)?;
+                    return Err(e);
+                }
+            };
         }
         report.final_state = LifecycleState::ReclaimPending.as_str().into();
 
         // 3. VALIDATE: revalidate dependencies and survivability after the
         // reservation, before any physical action.
-        self.with_inner(|g| {
+        if let Err(e) = self.with_inner(|g| {
             g.store.update_journal_phase(
                 &report.attempt_id,
                 JournalPhase::Validated,
                 self.clock.now_ms(),
             )
-        })?;
+        }) {
+            self.abort_reclaim(&report, &prior_obj, &e)?;
+            return Err(e);
+        }
         if let Err(e) = self.check_survivability(&prior_obj, &to_delete, to_delete_archives.len()) {
             self.abort_reclaim(&report, &prior_obj, &e)?;
             return Err(e);
@@ -1765,7 +1781,7 @@ impl Coordinator {
                 return Err(e);
             }
         };
-        let physical_plan: Vec<Replica> = self.with_inner(|g| {
+        let planned = self.with_inner(|g| {
             let mut scheduled: HashMap<(ContentHash, String), (usize, Replica)> = HashMap::new();
             let mut physical = Vec::new();
             for replica in &to_delete {
@@ -1811,9 +1827,24 @@ impl Coordinator {
                 }
             }
             Ok(physical)
-        })?;
+        });
+        // Planning only reads metadata. A plan that cannot be built, or
+        // cannot be encoded for the journal, is still a pre-execution failure.
+        let physical_plan: Vec<Replica> = match planned {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.abort_reclaim(&report, &prior_obj, &e)?;
+                return Err(e);
+            }
+        };
         let planned_payload =
-            crate::recovery::with_physical_deletions(&journal_payload, &physical_plan)?;
+            match crate::recovery::with_physical_deletions(&journal_payload, &physical_plan) {
+                Ok(payload) => payload,
+                Err(e) => {
+                    self.abort_reclaim(&report, &prior_obj, &e)?;
+                    return Err(e);
+                }
+            };
         if let Err(e) = self.with_inner(|g| {
             g.store.start_journal_physical(
                 &report.attempt_id,
@@ -1906,6 +1937,11 @@ impl Coordinator {
             }
             let mut reclaimed = current.clone();
             reclaimed.lifecycle_state = LifecycleState::Reclaimed;
+            // A RECLAIMED object owns no physical state. Recovery's commit
+            // clears the same accounting, so both paths leave the same row.
+            reclaimed.replication_count = 0;
+            reclaimed.physical_size = 0;
+            reclaimed.compressed_size = None;
             g.store.update_object_with_audit(&reclaimed, &AuditEntry {
                 id: 0,
                 ts_ms: self.clock.now_ms(),

@@ -744,6 +744,64 @@ fn failed_physical_delete_never_marks_reclaimed() {
     assert_eq!(store.list_open_journal().unwrap().len(), 1);
 }
 
+/// Regression: a reclaim committed in-process must leave the same RECLAIMED
+/// row that crash recovery writes. The object owns no physical state any
+/// more, so it carries no physical accounting either.
+#[test]
+fn committed_reclaim_clears_physical_accounting() {
+    let h = harness();
+    let data: Vec<u8> = (0..10_000u32)
+        .flat_map(|i| format!("row-{i:06};").into_bytes())
+        .collect();
+    let o = create_with_payload(&h.coordinator, obj("compressible"), &data);
+    h.coordinator.compress(&o.id, "t").unwrap();
+    let store = h.coordinator.store().unwrap();
+    let before = store.require_object(&o.id).unwrap();
+    assert!(before.physical_size > 0);
+    assert!(before.replication_count > 0);
+    assert!(before.compressed_size.is_some());
+
+    let report = reclaim(&h.coordinator, o.id, true).unwrap();
+    assert!(report.reclaimed);
+    let after = store.require_object(&o.id).unwrap();
+    assert_eq!(after.lifecycle_state, LifecycleState::Reclaimed);
+    assert_eq!(after.replication_count, 0);
+    assert_eq!(after.physical_size, 0);
+    assert_eq!(after.compressed_size, None);
+}
+
+/// Regression: a reclaim that fails while planning its physical deletions has
+/// done nothing physical. It rolls back like every other pre-execution
+/// failure instead of leaving the object RECLAIM_PENDING behind an open
+/// reservation that only a restart would clear.
+#[test]
+fn reclaim_planning_failure_rolls_back_the_reservation() {
+    let h = harness();
+    let payload = b"planned".to_vec();
+    let o = create_with_payload(&h.coordinator, obj("checkpoint"), &payload);
+    let store = h.coordinator.store().unwrap();
+    // Metadata drift: the dedup row backing the object's replica is gone.
+    store
+        .delete_dedup(&ContentHash::of(&payload), "memory")
+        .unwrap();
+
+    let err = reclaim(&h.coordinator, o.id, true).unwrap_err();
+    assert!(matches!(err, ReclaimError::Dedup(_)));
+    let after = store.require_object(&o.id).unwrap();
+    assert_eq!(after.lifecycle_state, LifecycleState::Hot);
+    assert!(!store.has_open_reservation_for(&o.id).unwrap());
+    assert!(store.list_open_journal().unwrap().is_empty());
+    // The payload was never touched.
+    let replicas = store.replicas_for(&o.id).unwrap();
+    assert_eq!(replicas.len(), 1);
+    assert!(h
+        .coordinator
+        .backend("memory")
+        .unwrap()
+        .exists(&replicas[0].location.key)
+        .unwrap());
+}
+
 #[test]
 fn min_retention_deadline_respected() {
     let h = harness();
