@@ -530,6 +530,14 @@ impl Coordinator {
                     "recovery is in progress".into(),
                 ));
             }
+            // A reclaim that waits for its node owns the object until recovery
+            // commits it or restores the journaled snapshot. A change accepted
+            // in between, such as a pin, would be lost or not honored.
+            if inner.store.has_open_reservation_for(id)? {
+                return Err(ReclaimError::ReservationConflict(format!(
+                    "object {id} already has an open reclamation reservation"
+                )));
+            }
             if !inner.active_objects.insert(*id) {
                 return Err(ReclaimError::ReservationConflict(format!(
                     "object {id} already has an operation in progress"
@@ -796,6 +804,24 @@ impl Coordinator {
         Ok(out)
     }
 
+    /// Make sure that the canonical payload of a dedup entry holds `data`,
+    /// whose hash is the identity of the entry. A payload that is gone or
+    /// damaged, for example because a memory backend lost it with a restart,
+    /// is written again. The entry stays as long as any owner does, so an
+    /// error here would lock this content out of the backend. The caller holds
+    /// the payload operation.
+    fn ensure_canonical_payload(&self, entry: &DedupEntry, data: &[u8]) -> Result<()> {
+        let canonical = self
+            .read_payload(&entry.backend, &entry.key)
+            .and_then(|stored| crate::integrity::verify_sha256(&stored, &entry.content_hash));
+        match canonical {
+            Err(ReclaimError::NotFound(_) | ReclaimError::IntegrityFailure(_)) => {
+                self.write_payload_to(&entry.backend, &entry.key, data)
+            }
+            other => other,
+        }
+    }
+
     fn store_payload_on_backend(
         &self,
         obj: &ReclaimObject,
@@ -817,8 +843,7 @@ impl Coordinator {
                     "zero-reference dedup row for {hash} on {backend_id}"
                 )));
             }
-            let canonical = self.read_payload(backend_id, &entry.key)?;
-            crate::integrity::verify_sha256(&canonical, &hash)?;
+            self.ensure_canonical_payload(&entry, data)?;
             self.with_inner(|g| g.store.dedup_acquire(&hash, backend_id))?;
             (entry.key, false)
         } else {
@@ -1295,6 +1320,23 @@ impl Coordinator {
             // create a cycle (A->B racing B->A).
             let mut graph = g.store.lineage_graph()?;
             graph.add_edge(parent, child, kind)?;
+            if kind == EdgeKind::DependsOn {
+                // An open reclaim has its dependency check behind it. Until it
+                // ends, nothing may start to depend on its object, neither
+                // directly nor through another object.
+                for open in g.store.list_open_reservations()? {
+                    let reaches_parent = open.object_id == parent
+                        || graph
+                            .dependency_safe(open.object_id, &|id| id != parent, &HashSet::new())
+                            .is_err();
+                    if reaches_parent {
+                        return Err(ReclaimError::ReservationConflict(format!(
+                            "object {} has an open reclamation reservation and takes no new dependents",
+                            open.object_id
+                        )));
+                    }
+                }
+            }
             g.store.add_lineage_edge(parent, child, kind)?;
             g.store.append_audit(&AuditEntry {
                 id: 0,
@@ -1618,12 +1660,6 @@ impl Coordinator {
                 obj.id
             )));
         }
-        if self.with_inner(|g| g.store.has_open_reservation_for(&obj.id))? {
-            return Err(ReclaimError::ReservationConflict(format!(
-                "object {} already has an open reclamation reservation",
-                obj.id
-            )));
-        }
         if let Some(deadline) = obj.min_retention_deadline_ms {
             if now < deadline {
                 return Err(ReclaimError::InvalidArgument(format!(
@@ -1705,12 +1741,6 @@ impl Coordinator {
                 | LifecycleState::Cold
                 | LifecycleState::Compressed
         ) {
-            if !Self::reconstructible(&obj) && obj.durability_class != DurabilityClass::Ephemeral {
-                return Err(ReclaimError::SurvivabilityViolation(format!(
-                    "object {} is not reconstructible and may not be reclaimed",
-                    obj.id
-                )));
-            }
             crate::lifecycle::check_transition(obj.lifecycle_state, LifecycleState::Recomputable)?;
             crate::lifecycle::check_transition(
                 LifecycleState::Recomputable,
@@ -1721,6 +1751,13 @@ impl Coordinator {
                 obj.lifecycle_state,
                 LifecycleState::ReclaimPending,
             )?;
+        }
+        // This holds for an archived object as well: its archive is deleted too.
+        if !Self::reconstructible(&obj) && obj.durability_class != DurabilityClass::Ephemeral {
+            return Err(ReclaimError::SurvivabilityViolation(format!(
+                "object {} is not reconstructible and may not be reclaimed",
+                obj.id
+            )));
         }
 
         // 2. RESERVE: attempt + reservation + journal + state transition.
@@ -2177,8 +2214,7 @@ impl Coordinator {
                     "zero-reference dedup row for {compressed_hash} on {backend_id}"
                 )));
             }
-            let canonical = self.read_payload(&backend_id, &entry.key)?;
-            crate::integrity::verify_sha256(&canonical, &compressed_hash)?;
+            self.ensure_canonical_payload(entry, &compressed_bytes)?;
             (entry.key.clone(), false)
         } else {
             (format!("{}-zstd", primary.location.key), true)
@@ -2482,18 +2518,31 @@ impl Coordinator {
         // Archiving does not evict an existing hot replica. If this object
         // still owns a valid logical copy, restoration is a state transition,
         // not a second ownership/refcount acquisition.
-        let existing_hot = self
-            .with_inner(|g| g.store.replicas_for(id))?
-            .into_iter()
-            .find(|replica| {
-                replica.valid
-                    && replica.location.kind != PhysicalKind::Archived
-                    && replica.content_hash == restored_hash
-            });
+        let mut existing_hot = None;
+        for mut replica in self.with_inner(|g| g.store.replicas_for(id))? {
+            if !replica.valid
+                || replica.location.kind == PhysicalKind::Archived
+                || replica.content_hash != restored_hash
+            {
+                continue;
+            }
+            let intact = self
+                .read_payload(&replica.location.backend, &replica.location.key)
+                .and_then(|bytes| crate::integrity::verify_sha256(&bytes, &restored_hash));
+            match intact {
+                Ok(()) => {
+                    existing_hot = Some(replica);
+                    break;
+                }
+                // The archive replaces a hot copy that is gone or damaged.
+                Err(ReclaimError::NotFound(_) | ReclaimError::IntegrityFailure(_)) => {
+                    replica.valid = false;
+                    self.with_inner(|g| g.store.update_replica(&replica))?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         if let Some(existing) = existing_hot {
-            let existing_bytes =
-                self.read_payload(&existing.location.backend, &existing.location.key)?;
-            crate::integrity::verify_sha256(&existing_bytes, &restored_hash)?;
             let mut restored = obj.clone();
             restored.lifecycle_state = LifecycleState::Warm;
             restored.physical_size = existing.size;
@@ -2504,26 +2553,27 @@ impl Coordinator {
             )
             .map_err(|_| ReclaimError::InvalidArgument("replica count exceeds u32".into()))?;
             self.with_inner(|g| {
-                g.store.update_object(&restored)?;
-                g.store.append_audit(&AuditEntry {
-                    id: 0,
-                    ts_ms: self.clock.now_ms(),
-                    actor: actor.into(),
-                    action: "OBJECT_RESTORED".into(),
-                    object_id: Some(obj.id),
-                    generation: Some(obj.generation),
-                    prior_state: Some(LifecycleState::Archived.as_str().into()),
-                    new_state: Some(LifecycleState::Warm.as_str().into()),
-                    policy: None,
-                    attempt_id: None,
-                    node: None,
-                    detail: json!({
-                        "backend": existing.location.backend,
-                        "key": existing.location.key,
-                        "reused_existing": true,
-                    }),
-                })?;
-                Ok(())
+                g.store.update_object_with_audit(
+                    &restored,
+                    &AuditEntry {
+                        id: 0,
+                        ts_ms: self.clock.now_ms(),
+                        actor: actor.into(),
+                        action: "OBJECT_RESTORED".into(),
+                        object_id: Some(obj.id),
+                        generation: Some(obj.generation),
+                        prior_state: Some(LifecycleState::Archived.as_str().into()),
+                        new_state: Some(LifecycleState::Warm.as_str().into()),
+                        policy: None,
+                        attempt_id: None,
+                        node: None,
+                        detail: json!({
+                            "backend": existing.location.backend,
+                            "key": existing.location.key,
+                            "reused_existing": true,
+                        }),
+                    },
+                )
             })?;
             return Ok(restored);
         }
@@ -2559,8 +2609,7 @@ impl Coordinator {
                     restored_hash
                 )));
             }
-            let canonical = self.read_payload(&hot_backend, &entry.key)?;
-            crate::integrity::verify_sha256(&canonical, &restored_hash)?;
+            self.ensure_canonical_payload(entry, &data)?;
             (entry.key.clone(), false)
         } else {
             let key = format!("{}-restored", record.key.replace(['/', '\\'], "-"));
@@ -2590,7 +2639,6 @@ impl Coordinator {
         restored.app_metadata.remove(COMPRESSION_ORIGINAL_SIZE_KEY);
         let mut dedup_recorded = false;
         let mut replica_recorded = false;
-        let mut object_updated = false;
         let metadata_result = self.with_inner(|g| {
             if existing.is_some() {
                 g.store.dedup_acquire(&restored_hash, &hot_backend)?;
@@ -2608,9 +2656,7 @@ impl Coordinator {
             replica_recorded = true;
             restored.replication_count = u32::try_from(g.store.valid_replica_count(id)?)
                 .map_err(|_| ReclaimError::InvalidArgument("replica count exceeds u32".into()))?;
-            g.store.update_object(&restored)?;
-            object_updated = true;
-            g.store.append_audit(&AuditEntry {
+            g.store.update_object_with_audit(&restored, &AuditEntry {
                 id: 0,
                 ts_ms: self.clock.now_ms(),
                 actor: actor.into(),
@@ -2623,14 +2669,10 @@ impl Coordinator {
                 attempt_id: None,
                 node: None,
                 detail: json!({"backend": replica.location.backend, "key": replica.location.key}),
-            })?;
-            Ok(())
+            })
         });
         if let Err(e) = metadata_result {
             let delete_payload = self.with_inner(|g| {
-                if object_updated {
-                    g.store.update_object(&obj)?;
-                }
                 if replica_recorded {
                     g.store.delete_replica(&replica.replica_id)?;
                 }

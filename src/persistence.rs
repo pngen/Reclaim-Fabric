@@ -439,9 +439,12 @@ impl Store {
                     "unversioned database contains {existing_application_schema} pre-existing application schema entries; refusing to bless an unknown or partial schema"
                 )));
             }
-            conn.execute_batch(SCHEMA_SQL).map_err(map_sqlite)?;
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(map_sqlite)?;
+            // One transaction: a process that ends in between must not leave
+            // an unversioned partial schema, which the check above refuses.
+            conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE; {SCHEMA_SQL} PRAGMA user_version={SCHEMA_VERSION}; COMMIT;"
+            ))
+            .map_err(map_sqlite)?;
         } else if version != SCHEMA_VERSION {
             return Err(ReclaimError::Persistence(format!(
                 "store schema version {version} is not supported by this binary (expected {SCHEMA_VERSION}); refusing to open or silently migrate"

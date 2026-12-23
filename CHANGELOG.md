@@ -94,6 +94,17 @@ Initial implementation of a vendor-neutral machine-state reclamation runtime for
 - One object whose cost values overflow made the candidate list fail for all objects.
 - On Windows, a deletion or replacement failed when another program had the file open for a
   moment.
+- While a reclaim waited for its node, a pin, protection, or new `DEPENDS_ON` edge was accepted
+  for its object and then lost or not honored. Such changes are now refused until it ends.
+- Damage that `verify` found in a shared payload kept an open reclaim of another owner from
+  being rolled back, and the coordinator from starting.
+- An archived `RECOMPUTABLE` object without a recompute cost could be reclaimed, which deleted
+  its last copy.
+- `restore` failed when the hot copy was lost, although the archive was intact.
+- Content whose stored payload was lost or damaged could not be registered again while an
+  object still referred to it.
+- Recovery and `restore` wrote a state change and its audit entry in two transactions.
+- A crash while a new store was set up left a partial schema that every later start refused.
 
 ### Security
 

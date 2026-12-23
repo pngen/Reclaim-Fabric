@@ -313,23 +313,25 @@ pub fn reconcile_store_with(
                     // the object FAILED for operator repair rather than guess.
                     let mut repaired = obj.clone();
                     repaired.lifecycle_state = LifecycleState::Failed;
-                    store.update_object(&repaired)?;
-                    store.append_audit(&AuditEntry {
-                        id: 0,
-                        ts_ms: now_ms,
-                        actor: "recovery".into(),
-                        action: "RECOVERY_MARK_FAILED".into(),
-                        object_id: Some(obj.id),
-                        generation: Some(obj.generation),
-                        prior_state: Some(LifecycleState::ReclaimPending.as_str().into()),
-                        new_state: Some(LifecycleState::Failed.as_str().into()),
-                        policy: None,
-                        attempt_id: Some(res.attempt_id),
-                        node: None,
-                        detail: serde_json::json!({
-                            "reason": "expired reservation with no reconcileable journal",
-                        }),
-                    })?;
+                    store.update_object_with_audit(
+                        &repaired,
+                        &AuditEntry {
+                            id: 0,
+                            ts_ms: now_ms,
+                            actor: "recovery".into(),
+                            action: "RECOVERY_MARK_FAILED".into(),
+                            object_id: Some(obj.id),
+                            generation: Some(obj.generation),
+                            prior_state: Some(LifecycleState::ReclaimPending.as_str().into()),
+                            new_state: Some(LifecycleState::Failed.as_str().into()),
+                            policy: None,
+                            attempt_id: Some(res.attempt_id),
+                            node: None,
+                            detail: serde_json::json!({
+                                "reason": "expired reservation with no reconcileable journal",
+                            }),
+                        },
+                    )?;
                 }
             }
             store.update_reservation(&res.reservation_id, "EXPIRED")?;
@@ -561,7 +563,6 @@ fn rollback(
     payload: &ParsedJournalPayload,
 ) -> Result<ReconcileOutcome> {
     let prior_obj = &payload.prior_object;
-    let mut audit: Option<AuditEntry> = None;
     if let Some(obj) = store.get_object(&entry.object_id)? {
         if obj.generation != entry.generation {
             return Err(ReclaimError::Recovery(format!(
@@ -570,49 +571,49 @@ fn rollback(
             )));
         }
         if obj.lifecycle_state != prior_obj.lifecycle_state {
-            let restored = prior_obj.clone();
-            store.update_object(&restored)?;
-            audit = Some(AuditEntry {
+            store.update_object_with_audit(
+                prior_obj,
+                &AuditEntry {
+                    id: 0,
+                    ts_ms: now_ms,
+                    actor: "recovery".into(),
+                    action: "RECOVERY_ROLLBACK".into(),
+                    object_id: Some(entry.object_id),
+                    generation: Some(entry.generation),
+                    prior_state: Some(obj.lifecycle_state.as_str().into()),
+                    new_state: Some(prior_obj.lifecycle_state.as_str().into()),
+                    policy: None,
+                    attempt_id: Some(entry.attempt_id),
+                    node: None,
+                    detail: serde_json::json!({"phase": entry.phase.as_str()}),
+                },
+            )?;
+        }
+    } else {
+        // Object row vanished mid-transaction; restore it from the journal.
+        store.create_object_with_audit(
+            prior_obj,
+            &AuditEntry {
                 id: 0,
                 ts_ms: now_ms,
                 actor: "recovery".into(),
-                action: "RECOVERY_ROLLBACK".into(),
+                action: "RECOVERY_RESTORE_OBJECT".into(),
                 object_id: Some(entry.object_id),
                 generation: Some(entry.generation),
-                prior_state: Some(obj.lifecycle_state.as_str().into()),
-                new_state: Some(restored.lifecycle_state.as_str().into()),
+                prior_state: None,
+                new_state: Some(prior_obj.lifecycle_state.as_str().into()),
                 policy: None,
                 attempt_id: Some(entry.attempt_id),
                 node: None,
                 detail: serde_json::json!({"phase": entry.phase.as_str()}),
-            });
-        }
-    } else {
-        // Object row vanished mid-transaction; restore it from the journal.
-        store.create_object(prior_obj)?;
-        audit = Some(AuditEntry {
-            id: 0,
-            ts_ms: now_ms,
-            actor: "recovery".into(),
-            action: "RECOVERY_RESTORE_OBJECT".into(),
-            object_id: Some(entry.object_id),
-            generation: Some(entry.generation),
-            prior_state: None,
-            new_state: Some(prior_obj.lifecycle_state.as_str().into()),
-            policy: None,
-            attempt_id: Some(entry.attempt_id),
-            node: None,
-            detail: serde_json::json!({"phase": entry.phase.as_str()}),
-        });
+            },
+        )?;
     }
 
     restore_rollback_metadata(store, entry, payload)?;
     // Recompute rather than incrementing blindly: EXECUTE may have released
     // all, some, or none of these references before the crash.
     repair_dedup_counts(store)?;
-    if let Some(audit) = audit {
-        store.append_audit(&audit)?;
-    }
     store.update_reservation_for_attempt(&entry.attempt_id, "RELEASED")?;
     store.reconcile_attempt(&entry.attempt_id, AttemptStatus::RolledBack, now_ms)?;
     // Finalize the journal last. If recovery crashes before this write, the
@@ -633,12 +634,13 @@ fn restore_rollback_metadata(
         .collect();
     for expected in &payload.replica_deletions {
         if let Some(actual) = replicas_by_id.get(&expected.replica_id) {
+            // `valid` may differ: verifying another owner of a shared payload
+            // also updates this replica, and that result is the newer one.
             if actual.object_id != expected.object_id
                 || actual.generation != expected.generation
                 || actual.location != expected.location
                 || actual.size != expected.size
                 || actual.content_hash != expected.content_hash
-                || actual.valid != expected.valid
             {
                 return Err(ReclaimError::Recovery(format!(
                     "journal {} cannot roll back conflicting replica {}",
@@ -773,24 +775,26 @@ fn commit_after_crash(
         reclaimed.replication_count = 0;
         reclaimed.physical_size = 0;
         reclaimed.compressed_size = None;
-        store.update_object(&reclaimed)?;
-        store.append_audit(&AuditEntry {
-            id: 0,
-            ts_ms: now_ms,
-            actor: "recovery".into(),
-            action: "RECOVERY_COMMIT".into(),
-            object_id: Some(entry.object_id),
-            generation: Some(entry.generation),
-            prior_state: Some(current.lifecycle_state.as_str().into()),
-            new_state: Some(LifecycleState::Reclaimed.as_str().into()),
-            policy: None,
-            attempt_id: Some(entry.attempt_id),
-            node: None,
-            detail: serde_json::json!({
-                "phase": entry.phase.as_str(),
-                "physical_confirmed": "payload gone",
-            }),
-        })?;
+        store.update_object_with_audit(
+            &reclaimed,
+            &AuditEntry {
+                id: 0,
+                ts_ms: now_ms,
+                actor: "recovery".into(),
+                action: "RECOVERY_COMMIT".into(),
+                object_id: Some(entry.object_id),
+                generation: Some(entry.generation),
+                prior_state: Some(current.lifecycle_state.as_str().into()),
+                new_state: Some(LifecycleState::Reclaimed.as_str().into()),
+                policy: None,
+                attempt_id: Some(entry.attempt_id),
+                node: None,
+                detail: serde_json::json!({
+                    "phase": entry.phase.as_str(),
+                    "physical_confirmed": "payload gone",
+                }),
+            },
+        )?;
     }
     store.update_reservation_for_attempt(&entry.attempt_id, "COMMITTED")?;
     store.reconcile_attempt(&entry.attempt_id, AttemptStatus::Committed, now_ms)?;

@@ -12,14 +12,17 @@ use reclaim_fabric::coordinator::{Clock, Coordinator, CoordinatorConfig, FrozenC
 use reclaim_fabric::errors::ReclaimError;
 use reclaim_fabric::integrity::ContentHash;
 use reclaim_fabric::lifecycle::LifecycleState;
+use reclaim_fabric::lineage::EdgeKind;
 use reclaim_fabric::node::{Node, NodeConfig};
-use reclaim_fabric::object::{PhysicalKind, PhysicalLocation, ReclaimObject, Replica};
+use reclaim_fabric::object::{
+    DurabilityClass, PhysicalKind, PhysicalLocation, ReclaimObject, Replica,
+};
 use reclaim_fabric::persistence::{
     Attempt, AttemptStatus, JournalEntry, JournalPhase, Reservation, Store,
 };
 use reclaim_fabric::pressure::PressureRegistry;
 use reclaim_fabric::protocol::{CreateObjectRequest, ReclaimRequest};
-use reclaim_fabric::recovery::{journal_payload, with_physical_deletions};
+use reclaim_fabric::recovery::{journal_payload, reconcile_store, with_physical_deletions};
 use reclaim_fabric::transport::{
     Client, Reply, Request, RequestHandler, Server, ServerConfig, WireMessage,
 };
@@ -501,10 +504,135 @@ fn coordinator_starts_before_the_node_of_an_open_reclaim() {
     assert!(
         wait_until(Duration::from_secs(10), || {
             state_of(&c, id) == LifecycleState::Reclaimed
+                && c.store().unwrap().list_open_journal().unwrap().is_empty()
         }),
         "the reclaim is still open although its node is back"
     );
-    assert!(c.store().unwrap().list_open_journal().unwrap().is_empty());
+}
+
+/// A pin that is accepted has to hold. While a reclaim waits for its node, the
+/// object belongs to it, and the settled reclaim restores the old snapshot.
+#[test]
+fn waiting_reclaim_accepts_no_changes_of_its_object() {
+    let f = Fixture::new();
+    let c = Arc::new(f.open().unwrap());
+    let server = serve(&c);
+    let node = f.node(&server.addr);
+    let o = create(&c, b"pinned too late", "n1/disk", &[]);
+    drop(node);
+    assert!(reclaim(&c, o.id).is_err());
+    assert_eq!(state_of(&c, o.id), LifecycleState::ReclaimPending);
+
+    for refused in [
+        c.pin(&o.id, "tester"),
+        c.set_protected(&o.id, true, "tester"),
+        c.touch(&o.id, "tester"),
+    ] {
+        assert!(
+            matches!(refused, Err(ReclaimError::ReservationConflict(_))),
+            "accepted, although the reclaim is still open"
+        );
+    }
+
+    f.clock.advance(31_000);
+    let _node = f.node(&server.addr);
+    assert!(
+        wait_until(Duration::from_secs(10), || c.pin(&o.id, "tester").is_ok()),
+        "the object is not usable although its node is back"
+    );
+    assert_eq!(state_of(&c, o.id), LifecycleState::Hot);
+    let error = reclaim(&c, o.id).unwrap_err();
+    assert!(matches!(error, ReclaimError::PinnedObject(_)), "{error}");
+}
+
+/// A reclaim that waits for its node is finished without another dependency
+/// check, so nothing may start to depend on its object in the meantime.
+#[test]
+fn waiting_reclaim_accepts_no_new_dependents() {
+    let f = Fixture::new();
+    let c = Arc::new(f.open().unwrap());
+    let server = serve(&c);
+    let node = f.node(&server.addr);
+    let base = create(&c, b"base state", "n1/disk", &[]);
+    let between = create(&c, b"can be computed again", "file:a", &[]);
+    let mut object = cheap_object();
+    object.recompute_cost = None;
+    let irreplaceable = c
+        .create_object(&CreateObjectRequest {
+            object,
+            payload_b64: None,
+            target_backend: None,
+            replicate_to: Vec::new(),
+        })
+        .unwrap();
+    let depend = |parent: &ReclaimObject| {
+        c.add_lineage(parent.id, irreplaceable.id, EdgeKind::DependsOn, "tester")
+    };
+    c.add_lineage(base.id, between.id, EdgeKind::DependsOn, "tester")
+        .unwrap();
+    drop(node);
+    assert!(reclaim(&c, base.id).is_err());
+    assert_eq!(state_of(&c, base.id), LifecycleState::ReclaimPending);
+
+    for parent in [&base, &between] {
+        assert!(matches!(
+            depend(parent),
+            Err(ReclaimError::ReservationConflict(_))
+        ));
+    }
+    assert_eq!(c.lineage().unwrap().all_edges().len(), 1);
+
+    f.clock.advance(31_000);
+    let _node = f.node(&server.addr);
+    assert!(
+        wait_until(Duration::from_secs(10), || depend(&base).is_ok()),
+        "the object takes no dependents although its reclaim has ended"
+    );
+    let error = reclaim(&c, base.id).unwrap_err();
+    assert!(
+        matches!(error, ReclaimError::DependencyViolation(_)),
+        "{error}"
+    );
+}
+
+/// Verifying one owner of a shared payload updates the replicas of all owners.
+/// That must not make the open reclaim of another owner unresolvable, which
+/// would also keep the coordinator from starting again.
+#[test]
+fn damage_found_during_a_waiting_reclaim_does_not_block_it() {
+    let f = Fixture::new();
+    let c = Arc::new(f.open().unwrap());
+    let server = serve(&c);
+    let node = f.node(&server.addr);
+    let content = b"shared content";
+    let waiting = create(&c, content, "file:a", &["n1/disk"]);
+    let other = create(&c, content, "file:a", &[]);
+    drop(node);
+    assert!(reclaim(&c, waiting.id).is_err());
+
+    let shared = c
+        .store()
+        .unwrap()
+        .replicas_for(&other.id)
+        .unwrap()
+        .remove(0);
+    std::fs::write(f.dir("file-a").join(&shared.location.key), b"damaged").unwrap();
+    c.verify(&other.id, "tester").unwrap();
+
+    f.clock.advance(31_000);
+    let _node = f.node(&server.addr);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            state_of(&c, waiting.id) != LifecycleState::ReclaimPending
+        }),
+        "the reclaim is still open although its node is back"
+    );
+    assert_eq!(state_of(&c, waiting.id), LifecycleState::Hot);
+    let replicas = c.store().unwrap().replicas_for(&waiting.id).unwrap();
+    assert_eq!(replicas.len(), 2);
+    for replica in replicas {
+        assert_eq!(replica.valid, replica.location.backend == "n1/disk");
+    }
 }
 
 /// Not being able to ask a node is no proof of damage.
@@ -541,6 +669,175 @@ fn reclaim_without_the_archive_backend_deletes_nothing() {
     assert_eq!(files_in(&f.dir("file-a")), 1);
     assert_eq!(state_of(&c, id), LifecycleState::Archived);
     assert!(c.store().unwrap().list_open_journal().unwrap().is_empty());
+}
+
+/// A RECOMPUTABLE object that nothing can recompute is refused when it is hot.
+/// Archiving it must not open a way around that, because the reclaim deletes
+/// the archive as well.
+#[test]
+fn archived_object_that_cannot_be_recomputed_is_not_reclaimed() {
+    let f = Fixture::new();
+    let c = f.open().unwrap();
+    let mut object = cheap_object();
+    object.recompute_cost = None;
+    object.durability_class = DurabilityClass::Recomputable;
+    let o = c
+        .create_object(&CreateObjectRequest {
+            object,
+            payload_b64: Some(reclaim_fabric::base64_payload(b"only copy")),
+            target_backend: Some("file:a".into()),
+            replicate_to: Vec::new(),
+        })
+        .unwrap();
+    for _ in 0..2 {
+        let error = reclaim(&c, o.id).unwrap_err();
+        assert!(
+            matches!(error, ReclaimError::SurvivabilityViolation(_)),
+            "{error}"
+        );
+        c.archive(&o.id, "tester").unwrap();
+    }
+    assert_eq!(files_in(&f.dir("file-a")), 1);
+    assert_eq!(files_in(&f.dir("archive")), 1);
+    assert_eq!(state_of(&c, o.id), LifecycleState::Archived);
+}
+
+/// The archive is there for the case that the hot copy is lost, here with the
+/// memory of the process that ended.
+#[test]
+fn restore_replaces_a_lost_hot_copy() {
+    let f = Fixture::new();
+    let contents: [&[u8]; 2] = [b"restored at once", b"verified first"];
+    let ids: Vec<Uuid> = {
+        let c = f.open().unwrap();
+        contents
+            .iter()
+            .map(|content| {
+                let o = create(&c, content, "memory", &[]);
+                c.archive(&o.id, "tester").unwrap();
+                o.id
+            })
+            .collect()
+    };
+    let c = f.open().unwrap();
+    c.verify(&ids[1], "tester").unwrap();
+    for (id, content) in ids.iter().zip(contents) {
+        let restored = c.restore(id, "tester").unwrap();
+        assert_eq!(restored.lifecycle_state, LifecycleState::Warm);
+        assert_eq!(restored.replication_count, 1);
+        let replicas = c.store().unwrap().replicas_for(id).unwrap();
+        let valid = replicas.iter().find(|r| r.valid).unwrap();
+        assert_eq!(
+            c.read_payload(&valid.location.backend, &valid.location.key)
+                .unwrap(),
+            content
+        );
+        assert!(reclaim(&c, *id).unwrap());
+    }
+    assert_eq!(c.store().unwrap().dedup_count().unwrap(), 0);
+}
+
+/// A payload that its backend lost must not keep the same content from being
+/// registered again.
+#[test]
+fn lost_payload_can_be_registered_again() {
+    let f = Fixture::new();
+    let content = b"computed twice";
+    {
+        let c = f.open().unwrap();
+        create(&c, content, "memory", &[]);
+    }
+    let c = f.open().unwrap();
+    let again = create(&c, content, "memory", &[]);
+    let result = c.verify(&again.id, "tester").unwrap();
+    assert_eq!(result["results"][0]["ok"], true);
+}
+
+/// Every committed transition is audited, so one whose audit entry cannot be
+/// written must not be committed.
+#[test]
+fn state_never_changes_without_its_audit_entry() {
+    let f = Fixture::new();
+    let c = f.open().unwrap();
+    let store = c.store().unwrap();
+    let raw = rusqlite::Connection::open(f.store_path()).unwrap();
+    raw.busy_timeout(Duration::from_secs(5)).unwrap();
+    let block_audit = || {
+        raw.execute_batch(
+            "CREATE TRIGGER block_audit BEFORE INSERT ON audit
+             BEGIN SELECT RAISE(ABORT, 'no audit'); END",
+        )
+        .unwrap()
+    };
+    let allow_audit = || raw.execute_batch("DROP TRIGGER block_audit").unwrap();
+
+    let archived = create(&c, b"archived", "file:a", &[]);
+    c.archive(&archived.id, "tester").unwrap();
+    block_audit();
+    assert!(c.restore(&archived.id, "tester").is_err());
+    assert_eq!(state_of(&c, archived.id), LifecycleState::Archived);
+    allow_audit();
+    c.restore(&archived.id, "tester").unwrap();
+
+    // The same for both results of a recovery.
+    for (still_there, action, state) in [
+        (true, "RECOVERY_ROLLBACK", LifecycleState::Hot),
+        (false, "RECOVERY_COMMIT", LifecycleState::Reclaimed),
+    ] {
+        let o = create(&c, action.as_bytes(), "file:a", &[]);
+        leave_reclaim_open(&store, &o, f.clock.now_ms());
+        block_audit();
+        let report = reconcile_store(&store, f.clock.now_ms(), &|_| Ok(still_there)).unwrap();
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(state_of(&c, o.id), LifecycleState::ReclaimPending);
+        allow_audit();
+        let report = reconcile_store(&store, f.clock.now_ms(), &|_| Ok(still_there)).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(state_of(&c, o.id), state);
+        assert_eq!(
+            store
+                .replay_audit(Some(&o.id), Some(action), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+/// Another connection sees every commit, just as a start after a crash does.
+/// None of them may show an unversioned partial schema, because the store
+/// refuses to open that.
+#[test]
+fn new_store_never_shows_a_partial_schema() {
+    let f = Fixture::new();
+    for round in 0..10 {
+        let path = f.dir(&format!("new-{round}.db"));
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        // The store uses this mode; set before, it lets the watcher read
+        // while the schema is written.
+        raw.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            let mut state = raw
+                .prepare(
+                    "SELECT (SELECT user_version FROM pragma_user_version),
+                            (SELECT COUNT(*) FROM sqlite_schema)",
+                )
+                .unwrap();
+            ready_tx.send(()).unwrap();
+            loop {
+                let (version, entries): (i64, i64) =
+                    state.query_row([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+                if version != 0 || entries != 0 {
+                    return (version, entries);
+                }
+            }
+        });
+        ready_rx.recv().unwrap();
+        Store::open(path.to_str().unwrap()).unwrap();
+        let (version, entries) = watcher.join().unwrap();
+        assert_ne!(version, 0, "{entries} schema entries without a version");
+    }
 }
 
 /// Another connection sees every commit, just as a restart after a crash
