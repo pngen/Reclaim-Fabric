@@ -130,6 +130,38 @@ impl Backend for MemoryBackend {
     }
 }
 
+/// Run a rename, link, or deletion of `path` again while Windows refuses it
+/// because another process has the file open, for example a virus scanner that
+/// looks at a new file. Such a refusal passes within moments, but reported as
+/// a failed deletion it would end a reclaim halfway.
+pub(crate) fn retry_while_in_use(
+    path: &Path,
+    mut operation: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let error = match operation() {
+            Err(e) if cfg!(windows) => e,
+            result => return result,
+        };
+        let may_pass = match error.raw_os_error() {
+            Some(SHARING_VIOLATION | LOCK_VIOLATION) => true,
+            // Also the answer for a directory or a read-only file.
+            Some(ACCESS_DENIED) => {
+                !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() || m.permissions().readonly())
+            }
+            _ => false,
+        };
+        if !may_pass || std::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Durable local-filesystem payload backend.
 ///
 /// Writes are atomic: write to a temp file in the same directory, fsync, then
@@ -261,7 +293,7 @@ impl Backend for FileBackend {
             file.sync_all()
                 .map_err(|e| ReclaimError::Io(format!("syncing {}: {e}", tmp.display())))?;
             drop(file);
-            fs::rename(&tmp, &path).map_err(|e| {
+            retry_while_in_use(&path, || fs::rename(&tmp, &path)).map_err(|e| {
                 ReclaimError::Io(format!(
                     "renaming {} -> {}: {e}",
                     tmp.display(),
@@ -274,7 +306,7 @@ impl Backend for FileBackend {
         if result.is_err() {
             // Best-effort cleanup of a temp created by this call. The UUID and
             // create_new ensure it cannot name another writer's file.
-            let _ = fs::remove_file(&tmp);
+            let _ = retry_while_in_use(&tmp, || fs::remove_file(&tmp));
         }
         result
     }
@@ -309,7 +341,7 @@ impl Backend for FileBackend {
 
     fn delete(&self, key: &str) -> Result<()> {
         let path = self.path_for(key)?;
-        match fs::remove_file(&path) {
+        match retry_while_in_use(&path, || fs::remove_file(&path)) {
             Ok(()) => self.sync_root(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(ReclaimError::Io(format!(

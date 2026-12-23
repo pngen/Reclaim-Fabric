@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::backends::retry_while_in_use;
 use crate::errors::{ReclaimError, Result};
 use crate::integrity::ContentHash;
 
@@ -59,7 +60,7 @@ struct TempArchiveFile(PathBuf);
 
 impl Drop for TempArchiveFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = retry_while_in_use(&self.0, || fs::remove_file(&self.0));
     }
 }
 
@@ -202,7 +203,7 @@ impl LocalFsArchive {
         cause: impl std::fmt::Display,
     ) -> ReclaimError {
         let mut cleanup_errors = Vec::new();
-        match fs::remove_file(path) {
+        match retry_while_in_use(path, || fs::remove_file(path)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => cleanup_errors.push(format!("remove {}: {e}", path.display())),
@@ -281,7 +282,7 @@ impl ArchiveBackend for LocalFsArchive {
         // hard_link is an atomic create-without-replacement operation on the
         // same filesystem. Unlike rename, it never overwrites an immutable
         // archive and has consistent collision behavior on Windows and Unix.
-        match fs::hard_link(&temp_guard.0, &final_path) {
+        match retry_while_in_use(&temp_guard.0, || fs::hard_link(&temp_guard.0, &final_path)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let existing = self.read_regular_file(&final_path, "race read")?;
@@ -347,7 +348,7 @@ impl ArchiveBackend for LocalFsArchive {
         let legacy = self.legacy_path_for(key)?;
         let mut removed = false;
         for candidate in [&path, &legacy] {
-            match fs::remove_file(candidate) {
+            match retry_while_in_use(candidate, || fs::remove_file(candidate)) {
                 Ok(()) => removed = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {

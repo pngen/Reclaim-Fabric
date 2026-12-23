@@ -75,6 +75,25 @@ Initial implementation of a vendor-neutral machine-state reclamation runtime for
   rejected at creation.
 - Archive keys containing `/` produced invalid temporary paths; keys are flattened.
 - Empty-frame/clean-EOF handling and drain behavior validated under repeated runs.
+- A crash between two planned deletions, or during object creation, kept the coordinator
+  from ever starting again. Recovery finishes the deletions, and drops the metadata of an
+  object that was never published.
+- An open reclaim on a node-hosted backend kept the coordinator from starting, although the
+  node can only register with a running coordinator. The reclaim now waits for the node.
+- A node that stopped during a reclaim shut the coordinator down.
+- One busy or failed store write ended the coordinator's authority for good. Only a claim by
+  another coordinator does now, and that ends the process instead of leaving it running.
+- A reclaim found out that an archive backend is missing after it had deleted the hot copy.
+- `verify` marked replicas as damaged when their node did not answer.
+- Compression replaced the replica in several transactions; a crash between them lost the
+  only record of the payload.
+- A pause of more than one second inside a frame, a panicking handler, or one connection
+  that could not be set up ended the connection or the whole server.
+- A closed connection was not visible to the peer until the next one was accepted.
+- Nodes that stopped sending heartbeats were only retired when another node registered.
+- One object whose cost values overflow made the candidate list fail for all objects.
+- On Windows, a deletion or replacement failed when another program had the file open for a
+  moment.
 
 ### Security
 

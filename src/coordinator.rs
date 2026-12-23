@@ -38,7 +38,7 @@ use crate::protocol::{
     CreateObjectRequest, NodeOperationReply, NodeOperationRequest, NodeRegisterReply,
     NodeRegisterRequest, ReclaimRequest,
 };
-use crate::recovery::{journal_payload, reconcile_store};
+use crate::recovery::{journal_payload, reconcile_store_with, PhysicalTruth};
 use crate::transport::Client;
 
 const COMPRESSION_ORIGINAL_SIZE_KEY: &str = "reclaim_fabric.internal.compression_original_size";
@@ -175,6 +175,9 @@ pub struct Coordinator {
     clock: Arc<dyn Clock>,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     authority_lost: Arc<std::sync::atomic::AtomicBool>,
+    /// Node-hosted backends that open reclaims wait for. A heartbeat of a node
+    /// that hosts one of them reconciles these reclaims.
+    awaited_backends: Mutex<HashSet<String>>,
     heartbeat_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -190,6 +193,12 @@ struct PayloadOperationGuard<'a> {
 
 struct RecoveryOperationGuard<'a> {
     coordinator: &'a Coordinator,
+}
+
+/// Answer to a payload question that a node may not be able to give now.
+enum NodeAnswer {
+    Known(bool),
+    Unavailable(String),
 }
 
 impl Drop for ObjectOperationGuard<'_> {
@@ -310,6 +319,7 @@ impl Coordinator {
             clock,
             shutdown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             authority_lost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            awaited_backends: Mutex::new(HashSet::new()),
             heartbeat_handle: Mutex::new(None),
         };
 
@@ -327,6 +337,11 @@ impl Coordinator {
                 "recovery left unresolved journal state: {}",
                 report.errors.join("; ")
             )));
+        }
+        // A node can only register with a running coordinator, so attempts that
+        // wait for one must not keep the coordinator from starting.
+        for reason in &report.deferred {
+            log::warn!("recovery deferred until its node registers: {reason}");
         }
         coordinator.start_authority_heartbeat()?;
         Ok(coordinator)
@@ -357,6 +372,13 @@ impl Coordinator {
 
     pub fn shutdown_requested(&self) -> bool {
         self.shutdown.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// True once this coordinator may no longer act on its store, either
+    /// because another one took over or because it was released.
+    pub fn authority_lost(&self) -> bool {
+        self.authority_lost
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn store(&self) -> Result<Store> {
@@ -405,8 +427,12 @@ impl Coordinator {
             guard.epoch,
             self.clock.now_ms(),
         ) {
-            self.authority_lost
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Only a rejected claim ends the authority. A store that is busy or
+            // out of space fails this call and may work again for the next.
+            if matches!(e, ReclaimError::ReservationConflict(_)) {
+                self.authority_lost
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             return Err(e);
         }
         f(&mut guard)
@@ -445,8 +471,10 @@ impl Coordinator {
                     store.coordinator_heartbeat(&process_id, &boot_id, epoch, clock.now_ms())
                 {
                     log::error!("coordinator authority heartbeat failed: {e}");
-                    authority_lost.store(true, std::sync::atomic::Ordering::SeqCst);
-                    break;
+                    if matches!(e, ReclaimError::ReservationConflict(_)) {
+                        authority_lost.store(true, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
                 }
             }
         });
@@ -1443,9 +1471,11 @@ impl Coordinator {
         let now = self.now_ms();
         let mut results: Vec<PolicyDecision> = Vec::new();
         for obj in objects {
-            if obj.lifecycle_state == LifecycleState::Reclaimed
-                || obj.lifecycle_state == LifecycleState::Failed
-            {
+            // An open reclaim owns its object until it is finished.
+            if matches!(
+                obj.lifecycle_state,
+                LifecycleState::Reclaimed | LifecycleState::Failed | LifecycleState::ReclaimPending
+            ) {
                 continue;
             }
             // Lineage-derived dependency value (single graph query, batched).
@@ -1471,7 +1501,17 @@ impl Coordinator {
                 dependency_value: dependency_value * 10_000.0,
                 survivability_value,
             };
-            let decision = crate::policy::decide(&registry, &obj, pressure, epoch, now, &context)?;
+            let decision =
+                match crate::policy::decide(&registry, &obj, pressure, epoch, now, &context) {
+                    Ok(decision) => decision,
+                    // The cost values of this object are valid one by one but
+                    // overflow together. That must not hide all other objects.
+                    Err(ReclaimError::InvalidArgument(reason)) => {
+                        log::warn!("object {} cannot be a candidate: {reason}", obj.id);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
             if decision.decision.verdict == crate::economics::ReclaimVerdict::Reclaim {
                 results.push(decision);
             }
@@ -1626,6 +1666,31 @@ impl Coordinator {
         // leak corrupt physical state after the object becomes RECLAIMED.
         let to_delete: Vec<Replica> = replicas.clone();
         let to_delete_archives = archives.clone();
+
+        // Resolve the archive backends now. A missing one must not be found
+        // after the first payload is already deleted.
+        let archive_targets = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| ReclaimError::Internal("coordinator poisoned".into()))?;
+            to_delete_archives
+                .iter()
+                .map(|archive| {
+                    guard
+                        .archives
+                        .iter()
+                        .find(|a| a.id() == archive.backend)
+                        .map(|backend| (archive.clone(), backend.clone()))
+                        .ok_or_else(|| {
+                            ReclaimError::ArchiveFailure(format!(
+                                "archive backend {} unavailable",
+                                archive.backend
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
 
         // Survivability must hold BEFORE we reserve anything.
         self.check_survivability(&obj, &to_delete, to_delete_archives.len())?;
@@ -1860,33 +1925,21 @@ impl Coordinator {
         for replica in &physical_plan {
             let backend_id = &replica.location.backend;
             let key = &replica.location.key;
-            match self.delete_payload(backend_id, key) {
-                Ok(()) => {
+            match self.node_payload(replica, || {
+                self.delete_payload(backend_id, key).map(|()| true)
+            }) {
+                Ok(NodeAnswer::Known(_)) => {
                     deleted.push(replica.replica_id);
+                }
+                Ok(NodeAnswer::Unavailable(reason)) => {
+                    return Err(self.defer_reclaim(&report, &reason));
                 }
                 Err(e) => {
                     return Err(self.indeterminate_reclaim(&report, &e, "PHYSICAL_RECLAIM_FAILED"));
                 }
             }
         }
-        for archive in &to_delete_archives {
-            let backend = {
-                let guard = self
-                    .inner
-                    .lock()
-                    .map_err(|_| ReclaimError::Internal("coordinator poisoned".into()))?;
-                guard
-                    .archives
-                    .iter()
-                    .find(|a| a.id() == archive.backend)
-                    .cloned()
-                    .ok_or_else(|| {
-                        ReclaimError::ArchiveFailure(format!(
-                            "archive backend {} unavailable",
-                            archive.backend
-                        ))
-                    })?
-            };
+        for (archive, backend) in &archive_targets {
             let archive_result = backend.delete(&archive.key);
             match archive_result {
                 Ok(()) => deleted_archives.push(archive.archive_id.clone()),
@@ -1901,9 +1954,15 @@ impl Coordinator {
         for replica in &physical_plan {
             let backend_id = &replica.location.backend;
             let key = &replica.location.key;
-            let exists = self
-                .payload_exists(backend_id, key)
+            let answer = self
+                .node_payload(replica, || self.payload_exists(backend_id, key))
                 .map_err(|e| self.indeterminate_reclaim(&report, &e, "RECLAIM_VERIFY_FAILED"))?;
+            let exists = match answer {
+                NodeAnswer::Known(exists) => exists,
+                NodeAnswer::Unavailable(reason) => {
+                    return Err(self.defer_reclaim(&report, &reason));
+                }
+            };
             if exists {
                 let e = ReclaimError::IntegrityFailure(format!(
                     "payload still exists after reclaim: {backend_id}:{key}"
@@ -2008,9 +2067,9 @@ impl Coordinator {
                 recovered: false,
             })
         });
+        self.request_shutdown();
         self.authority_lost
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.request_shutdown();
         match failure_result {
             Ok(()) => ReclaimError::Recovery(message),
             Err(failure_error) => ReclaimError::Recovery(format!(
@@ -2125,6 +2184,22 @@ impl Coordinator {
             (format!("{}-zstd", primary.location.key), true)
         };
         let owner_node = self.node_for_backend(&backend_id)?;
+        if primary.content_hash != ContentHash::empty() {
+            let entry = self
+                .with_inner(|g| g.store.get_dedup(&primary.content_hash, &backend_id))?
+                .ok_or_else(|| {
+                    ReclaimError::Dedup(format!(
+                        "missing source dedup row for {} on {backend_id}",
+                        primary.content_hash
+                    ))
+                })?;
+            if entry.key != primary.location.key {
+                return Err(ReclaimError::Dedup(format!(
+                    "source dedup key {} disagrees with replica key {}",
+                    entry.key, primary.location.key
+                )));
+            }
+        }
         if write_payload {
             if let Err(e) = self.write_payload_to(&backend_id, &new_key, &compressed_bytes) {
                 return match self.delete_payload(&backend_id, &new_key) {
@@ -2135,28 +2210,6 @@ impl Coordinator {
                 };
             }
         }
-        let old_dedup = if primary.content_hash == ContentHash::empty() {
-            None
-        } else {
-            let entry = self
-                .with_inner(|g| g.store.get_dedup(&primary.content_hash, &backend_id))?
-                .ok_or_else(|| {
-                    ReclaimError::Dedup(format!(
-                        "missing source dedup row for {} on {backend_id}",
-                        primary.content_hash
-                    ))
-                })?;
-            if entry.key != primary.location.key {
-                if write_payload {
-                    let _ = self.delete_payload(&backend_id, &new_key);
-                }
-                return Err(ReclaimError::Dedup(format!(
-                    "source dedup key {} disagrees with replica key {}",
-                    entry.key, primary.location.key
-                )));
-            }
-            Some(entry)
-        };
         let mut updated = obj.clone();
         updated.compressed_size = Some(result.compressed_size);
         updated.lifecycle_state = LifecycleState::Compressed;
@@ -2202,74 +2255,25 @@ impl Coordinator {
             }),
         };
 
-        let mut new_ref_recorded = false;
-        let mut old_ref_released = false;
-        let mut old_replica_deleted = false;
-        let mut new_replica_added = false;
-        let metadata_result = self.with_inner(|g| {
-            if primary.content_hash != compressed_hash {
-                if existing_new.is_some() {
-                    g.store.dedup_acquire(&compressed_hash, &backend_id)?;
-                } else {
-                    g.store.insert_dedup(&DedupEntry {
-                        content_hash: compressed_hash,
-                        backend: backend_id.clone(),
-                        key: compressed_replica.location.key.clone(),
-                        ref_count: 1,
-                        payload_size: result.compressed_size,
-                    })?;
+        // One transaction: a crash must not leave the object without a replica.
+        let source_unreferenced = match self.with_inner(|g| {
+            g.store
+                .swap_replica_with_audit(primary, &compressed_replica, &updated, &audit)
+        }) {
+            Ok(last) => last,
+            Err(e) => {
+                if write_payload {
+                    self.delete_payload(&backend_id, &compressed_replica.location.key)
+                        .map_err(|cleanup| {
+                            ReclaimError::Internal(format!(
+                                "compression metadata failed ({e}); payload cleanup also failed ({cleanup})"
+                            ))
+                        })?;
                 }
-                new_ref_recorded = true;
-                if old_dedup.is_some() {
-                    g.store.dedup_release(&primary.content_hash, &backend_id)?;
-                    old_ref_released = true;
-                }
+                return Err(e);
             }
-            g.store.delete_replica(&primary.replica_id)?;
-            old_replica_deleted = true;
-            g.store.add_replica(&compressed_replica)?;
-            new_replica_added = true;
-            g.store.update_object_with_audit(&updated, &audit)
-        });
-        if let Err(e) = metadata_result {
-            let cleanup_result = self.with_inner(|g| {
-                if new_replica_added {
-                    g.store.delete_replica(&compressed_replica.replica_id)?;
-                }
-                if old_replica_deleted {
-                    g.store.add_replica(primary)?;
-                }
-                if old_ref_released {
-                    let old = old_dedup.as_ref().ok_or_else(|| {
-                        ReclaimError::Dedup("missing source dedup rollback snapshot".into())
-                    })?;
-                    if g.store
-                        .get_dedup(&old.content_hash, &old.backend)?
-                        .is_some()
-                    {
-                        g.store.dedup_acquire(&old.content_hash, &old.backend)?;
-                    } else {
-                        g.store.insert_dedup(old)?;
-                    }
-                }
-                if new_ref_recorded {
-                    g.store.dedup_release(&compressed_hash, &backend_id)?;
-                }
-                Ok(())
-            });
-            if write_payload {
-                let _ = self.delete_payload(&backend_id, &compressed_replica.location.key);
-            }
-            return match cleanup_result {
-                Ok(()) => Err(e),
-                Err(cleanup) => Err(ReclaimError::Internal(format!(
-                    "compression metadata failed ({e}); rollback also failed ({cleanup})"
-                ))),
-            };
-        }
-        if old_dedup.as_ref().is_some_and(|entry| entry.ref_count == 1)
-            && primary.content_hash != compressed_hash
-        {
+        };
+        if source_unreferenced {
             if let Err(e) = self.delete_payload(&backend_id, &primary.location.key) {
                 self.with_inner(|g| {
                     g.store.insert_failure(&FailureRecord {
@@ -2668,6 +2672,21 @@ impl Coordinator {
                 Err(e) => Err(e),
             };
             match verified {
+                // Payload that cannot be read right now, for example because
+                // its node is down, is not proven corrupt or missing.
+                Err(e)
+                    if !matches!(
+                        e,
+                        ReclaimError::NotFound(_) | ReclaimError::IntegrityFailure(_)
+                    ) =>
+                {
+                    results.push(json!({
+                        "replica": replica.replica_id.to_string(),
+                        "ok": false,
+                        "unavailable": true,
+                        "error": e.to_string(),
+                    }));
+                }
                 Ok(()) => {
                     results.push(json!({"replica": replica.replica_id.to_string(), "ok": true}));
                     let mut r = replica.clone();
@@ -2908,14 +2927,42 @@ impl Coordinator {
 
     pub fn node_heartbeat(&self, node_id: &str) -> Result<u64> {
         let now = self.now_ms();
-        self.with_inner(|g| {
+        let hosted: Vec<String> = self.with_inner(|g| {
             let info = g
                 .nodes
                 .get_mut(node_id)
                 .ok_or_else(|| ReclaimError::NotFound(format!("node {node_id}")))?;
             info.last_seen_ms = info.last_seen_ms.max(now);
-            Ok(g.epoch)
-        })
+            Ok(info.backends.iter().map(|b| b.id.clone()).collect())
+        })?;
+        let awaited = {
+            let awaited = self
+                .awaited_backends
+                .lock()
+                .map_err(|_| ReclaimError::Internal("coordinator poisoned".into()))?;
+            hosted.iter().any(|id| awaited.contains(id))
+        };
+        if awaited {
+            self.resume_deferred_recovery();
+        }
+        Ok(self.epoch)
+    }
+
+    /// Reconcile reclaims that waited for a node. This runs on a heartbeat and
+    /// not on the registration, because a node only accepts operations once it
+    /// knows the epoch from the registration reply.
+    fn resume_deferred_recovery(&self) {
+        match self.recover() {
+            Ok(report) => log::info!(
+                "deferred recovery: committed={:?} rolled_back={:?} deferred={:?} errors={:?}",
+                report.committed,
+                report.rolled_back,
+                report.deferred,
+                report.errors
+            ),
+            // Lifecycle operations are running; the next heartbeat retries.
+            Err(e) => log::debug!("deferred recovery postponed: {e}"),
+        }
     }
 
     pub fn node_report_pressure(&self, node_id: &str, metrics: PressureMetrics) -> Result<()> {
@@ -2979,57 +3026,14 @@ impl Coordinator {
     /// Reconcile the store against physical truth.
     pub fn recover(&self) -> Result<crate::recovery::RecoveryReport> {
         let _recovery = self.begin_recovery()?;
-        let report = reconcile_store(&self.store()?, self.now_ms(), &|payload| {
-            // Determine whether scheduled deletions are physically gone.
-            let (_replica_deletions, deletions, archive_deletions) =
-                crate::recovery::parse_journal_deletions(payload)?;
-            if deletions.is_empty() && archive_deletions.is_empty() {
-                return Ok(true);
-            }
-            let mut any_exists = false;
-            let mut any_missing = false;
-            for r in &deletions {
-                if self.payload_exists(&r.location.backend, &r.location.key)? {
-                    any_exists = true;
-                } else {
-                    any_missing = true;
-                }
-                if any_exists && any_missing {
-                    return Err(ReclaimError::Recovery(
-                        "journal deletions have mixed physical state; refusing to restore missing data or commit present data".into(),
-                    ));
-                }
-            }
-            for a in &archive_deletions {
-                let backend = {
-                    let guard = self
-                        .inner
-                        .lock()
-                        .map_err(|_| ReclaimError::Internal("coordinator poisoned".into()))?;
-                    guard
-                        .archives
-                        .iter()
-                        .find(|b| b.id() == a.backend)
-                        .cloned()
-                        .ok_or_else(|| {
-                            ReclaimError::Recovery(format!(
-                                "archive backend {} is unavailable during recovery",
-                                a.backend
-                            ))
-                        })?
-                };
-                if backend.exists(&a.key)? {
-                    any_exists = true;
-                } else {
-                    any_missing = true;
-                }
-                if any_exists && any_missing {
-                    return Err(ReclaimError::Recovery(
-                        "journal deletions have mixed physical state; refusing to restore missing data or commit present data".into(),
-                    ));
-                }
-            }
-            Ok(any_exists)
+        let store = self.store()?;
+        // Filled again by the attempts that still have to wait.
+        self.awaited_backends
+            .lock()
+            .map_err(|_| ReclaimError::Internal("coordinator poisoned".into()))?
+            .clear();
+        let report = reconcile_store_with(&store, self.now_ms(), &|payload| {
+            self.settle_planned_deletions(&store, payload)
         })?;
         let recovery_detail = serde_json::to_value(&report).map_err(ReclaimError::from)?;
         self.with_inner(|g| {
@@ -3050,6 +3054,153 @@ impl Coordinator {
             Ok(())
         })?;
         Ok(report)
+    }
+
+    /// Find out whether the planned deletions of an open attempt happened, and
+    /// finish them when only some did: what is gone cannot be restored, and
+    /// the plan was validated and made durable before the first deletion.
+    fn settle_planned_deletions(
+        &self,
+        store: &Store,
+        payload: &serde_json::Value,
+    ) -> Result<PhysicalTruth> {
+        let (scheduled, deletions, archive_deletions) =
+            crate::recovery::parse_journal_deletions(payload)?;
+        if deletions.is_empty() && archive_deletions.is_empty() {
+            return Ok(PhysicalTruth::Present);
+        }
+        let mut present = Vec::new();
+        for replica in &deletions {
+            match self.node_payload(replica, || {
+                self.payload_exists(&replica.location.backend, &replica.location.key)
+            })? {
+                NodeAnswer::Known(true) => present.push(replica),
+                NodeAnswer::Known(false) => {}
+                NodeAnswer::Unavailable(reason) => return Ok(PhysicalTruth::Unavailable(reason)),
+            }
+        }
+        let mut present_archives = Vec::new();
+        for archive in &archive_deletions {
+            let backend = {
+                let guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| ReclaimError::Internal("coordinator poisoned".into()))?;
+                guard
+                    .archives
+                    .iter()
+                    .find(|b| b.id() == archive.backend)
+                    .cloned()
+                    .ok_or_else(|| {
+                        ReclaimError::Recovery(format!(
+                            "archive backend {} is unavailable during recovery",
+                            archive.backend
+                        ))
+                    })?
+            };
+            if backend.exists(&archive.key)? {
+                present_archives.push((archive, backend));
+            }
+        }
+        let still_there = present.len() + present_archives.len();
+        if still_there == deletions.len() + archive_deletions.len() {
+            return Ok(PhysicalTruth::Present);
+        }
+
+        let replicas = store.all_replicas()?;
+        for replica in present {
+            // Another object may have stored the same content since.
+            let shared = replicas.iter().any(|other| {
+                other.location.backend == replica.location.backend
+                    && other.location.key == replica.location.key
+                    && !scheduled.iter().any(|s| s.replica_id == other.replica_id)
+            });
+            if shared {
+                continue;
+            }
+            let deleted = self.node_payload(replica, || {
+                self.delete_payload(&replica.location.backend, &replica.location.key)?;
+                self.payload_exists(&replica.location.backend, &replica.location.key)
+            })?;
+            match deleted {
+                NodeAnswer::Known(false) => {}
+                NodeAnswer::Known(true) => {
+                    return Err(ReclaimError::Recovery(format!(
+                        "payload still exists after its planned deletion: {}:{}",
+                        replica.location.backend, replica.location.key
+                    )))
+                }
+                NodeAnswer::Unavailable(reason) => return Ok(PhysicalTruth::Unavailable(reason)),
+            }
+        }
+        for (archive, backend) in present_archives {
+            backend.delete(&archive.key)?;
+            if backend.exists(&archive.key)? {
+                return Err(ReclaimError::Recovery(format!(
+                    "archive still exists after its planned deletion: {}:{}",
+                    archive.backend, archive.key
+                )));
+            }
+        }
+        Ok(PhysicalTruth::Gone)
+    }
+
+    /// Run a payload operation of a planned deletion. A node that is not
+    /// registered or does not answer is an expected state, and the backend is
+    /// noted as awaited. Any other failure is an error.
+    fn node_payload(
+        &self,
+        replica: &Replica,
+        operation: impl FnOnce() -> Result<bool>,
+    ) -> Result<NodeAnswer> {
+        let backend_id = &replica.location.backend;
+        if replica.owner_node.is_none() {
+            return operation().map(NodeAnswer::Known);
+        }
+        let known = self.with_inner(|g| {
+            Ok(Self::node_for_backend_locked(g, backend_id)?.is_some()
+                || g.backends.get(backend_id).is_ok())
+        })?;
+        let reason = if known {
+            match operation() {
+                Ok(answer) => return Ok(NodeAnswer::Known(answer)),
+                Err(e @ (ReclaimError::Transport(_) | ReclaimError::StaleEpoch { .. })) => {
+                    format!("the node of backend {backend_id} does not answer: {e}")
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            format!("the node of backend {backend_id} is not registered")
+        };
+        self.awaited_backends
+            .lock()
+            .map_err(|_| ReclaimError::Internal("coordinator poisoned".into()))?
+            .insert(backend_id.clone());
+        Ok(NodeAnswer::Unavailable(reason))
+    }
+
+    /// Leave a started reclaim open until its node is back. The object stays
+    /// RECLAIM_PENDING behind its reservation, and the journal says what is
+    /// left to do, so the coordinator can go on with other objects.
+    fn defer_reclaim(&self, report: &ReclaimReport, reason: &str) -> ReclaimError {
+        let recorded = self.with_inner(|g| {
+            g.store.insert_failure(&FailureRecord {
+                id: 0,
+                ts_ms: self.clock.now_ms(),
+                object_id: Some(report.object_id),
+                attempt_id: Some(report.attempt_id),
+                kind: "RECLAIM_DEFERRED".into(),
+                message: reason.to_string(),
+                recovered: false,
+            })
+        });
+        if let Err(e) = recorded {
+            log::error!("recording the deferred reclaim failed: {e}");
+        }
+        ReclaimError::Transport(format!(
+            "reclaim {} is not finished: {reason}; it continues when the node is back",
+            report.attempt_id
+        ))
     }
 
     pub fn stats(&self) -> Result<serde_json::Value> {

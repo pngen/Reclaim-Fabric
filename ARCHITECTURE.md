@@ -241,7 +241,9 @@ The reclaim lifecycle (src/coordinator.rs):
 A failure before physical execution is rolled back. Once physical execution has started,
 an unclassifiable backend error preserves the open journal and `RECLAIM_PENDING` state,
 records the failure, and fences/shuts down that coordinator so restart recovery can inspect
-physical truth. It is never guessed into `RECLAIMED` or terminal `FAILED` state.
+physical truth. It is never guessed into `RECLAIMED` or terminal `FAILED` state. A node that
+does not answer is the exception: its reclaim stays open and is reconciled when the node is
+back, and the coordinator goes on with other objects.
 
 Crash reconciliation (src/recovery.rs) at restart:
 
@@ -254,7 +256,9 @@ Crash reconciliation (src/recovery.rs) at restart:
 | `PHYSICAL_DONE` | every explicitly planned payload gone | commit |
 | `PHYSICAL_DONE` | every explicitly planned payload present | roll back |
 | `PHYSICAL_DONE` | empty physical plan | commit the completed shared-reference-only release |
-| physical descriptors disagree (some present, some gone) or cannot be queried | mixed/unknown | leave journal open and report a recovery error |
+| some planned payloads are gone, others still exist | partly deleted | finish the planned deletions and commit; a payload that another object references now is kept |
+| the node of a planned payload is not registered or does not answer | unknown for now | leave the journal open and the object `RECLAIM_PENDING`; reconcile on a heartbeat of that node |
+| a local or archive backend cannot be queried | unknown | leave journal open and report a recovery error |
 | none (expired reservation) | — | mark `FAILED` (fail closed) |
 
 Dedup ref counts and canonical keys are recomputed from live replicas. Missing rows are
@@ -364,13 +368,11 @@ examples/        12 runnable examples
   but physical backend I/O cannot participate in the SQLite transaction. Sudden process or
   power loss at those boundaries can require operator cleanup of an orphan payload/record.
 - Object creation likewise has a crash window between staged replica/dedup metadata and final
-  object publication. In-process failures compensate; sudden termination can leave an orphan
-  that prevents automatic recovery until repaired.
+  object publication. In-process failures compensate; after a sudden termination recovery drops
+  the staged metadata of the object that was never published. Its payload file can stay behind.
 - A coordinator restart cannot resolve an open reclaim journal for a node-hosted backend before
-  that node can re-register, because node routes are not persisted. Remote journal recovery
-  therefore requires operator intervention in this release.
-- A crash or failure between multiple planned physical deletions can leave mixed presence.
-  Recovery keeps the journal open rather than guessing or automatically resuming the plan.
+  that node registers again, because node routes are not persisted. The object stays
+  `RECLAIM_PENDING` until then.
 - Local in-memory replicas are not automatically invalidated merely because the coordinator
   process restarted; use durable backends where restart survivability matters.
 - Socket timeouts are per I/O call, not absolute per-frame deadlines. A slow-drip peer can retain

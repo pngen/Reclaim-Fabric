@@ -38,6 +38,8 @@ pub const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024; // 16 MiB
 pub const DEFAULT_PORT: u16 = 7910;
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const HEADER_LEN: usize = 12;
+/// Accept failures in a row after which the listener counts as broken.
+const MAX_ACCEPT_FAILURES: u32 = 100;
 
 /// Message types on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -501,13 +503,21 @@ impl Server {
     }
 
     /// Serve until shutdown is requested. Connection concurrency is bounded.
+    ///
+    /// A problem of one connection (a peer that is gone before it is set up,
+    /// a handler that panics, a thread that cannot be started) ends that
+    /// connection only. The server itself gives up when the listener keeps
+    /// failing.
     pub fn serve(&self) -> Result<()> {
+        let mut panicked = false;
+        let mut accept_failures = 0u32;
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
                 break;
             }
             match self.listener.accept() {
                 Ok((stream, _peer)) => {
+                    accept_failures = 0;
                     let finished = {
                         let mut guard = self.threads.lock().map_err(|_| {
                             ReclaimError::Internal("server thread list poisoned".into())
@@ -525,9 +535,10 @@ impl Server {
                         finished
                     };
                     for thread in finished {
-                        thread.handle.join().map_err(|_| {
-                            ReclaimError::Internal("server connection thread panicked".into())
-                        })?;
+                        if thread.handle.join().is_err() {
+                            log::error!("server connection thread panicked");
+                            panicked = true;
+                        }
                     }
                     let active = self
                         .threads
@@ -542,42 +553,36 @@ impl Server {
                         drop(stream);
                         continue;
                     }
-                    // Short read timeout: idle connections poll the shutdown
-                    // flag instead of blocking the drain for the full timeout.
-                    let read_timeout_ms = self.config.timeout_ms.min(1_000);
-                    stream
-                        .set_read_timeout(Some(Duration::from_millis(read_timeout_ms)))
-                        .map_err(io_err)?;
-                    stream
-                        .set_write_timeout(Some(Duration::from_millis(self.config.timeout_ms)))
-                        .map_err(io_err)?;
-                    // Accepted sockets inherit the listener's non-blocking
-                    // mode (Windows and Unix); connection threads use blocking
-                    // I/O with timeouts.
-                    stream.set_nonblocking(false).map_err(io_err)?;
-                    stream.set_nodelay(true).map_err(io_err)?;
-                    let control = stream.try_clone().map_err(io_err)?;
-                    let handler = self.handler.clone();
-                    let shutdown = self.shutdown.clone();
-                    let idle_timeout = Duration::from_millis(self.config.timeout_ms);
-                    let handle = std::thread::spawn(move || {
-                        let _ = handle_connection(stream, handler, shutdown, idle_timeout);
-                    });
-                    self.threads
-                        .lock()
-                        .map_err(|_| ReclaimError::Internal("server thread list poisoned".into()))?
-                        .push(ConnectionThread { handle, control });
+                    match self.start_connection(stream) {
+                        Ok(thread) => self
+                            .threads
+                            .lock()
+                            .map_err(|_| {
+                                ReclaimError::Internal("server thread list poisoned".into())
+                            })?
+                            .push(thread),
+                        Err(e) => log::warn!("dropping connection: {e}"),
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    accept_failures = 0;
                     std::thread::sleep(Duration::from_millis(self.config.shutdown_poll_ms));
                 }
                 Err(e) => {
                     if self.shutdown.load(Ordering::SeqCst) {
                         break;
                     }
-                    return Err(ReclaimError::Transport(format!(
-                        "listener accept failed: {e}"
-                    )));
+                    // A connection that is reset before it is accepted, or a
+                    // short lack of handles, passes. Only a listener that
+                    // never recovers ends the server.
+                    accept_failures += 1;
+                    if accept_failures >= MAX_ACCEPT_FAILURES {
+                        return Err(ReclaimError::Transport(format!(
+                            "listener accept failed {accept_failures} times in a row: {e}"
+                        )));
+                    }
+                    log::warn!("listener accept failed: {e}");
+                    std::thread::sleep(Duration::from_millis(self.config.shutdown_poll_ms));
                 }
             }
         }
@@ -614,7 +619,6 @@ impl Server {
                 .map_err(|_| ReclaimError::Internal("server thread list poisoned".into()))?;
             std::mem::take(&mut *guard)
         };
-        let mut panicked = false;
         for thread in handles {
             if thread.handle.join().is_err() {
                 panicked = true;
@@ -627,10 +631,81 @@ impl Server {
         }
         Ok(())
     }
+
+    /// Set up one accepted connection and start its thread.
+    fn start_connection(&self, stream: TcpStream) -> Result<ConnectionThread> {
+        // Short read timeout: idle connections poll the shutdown flag instead
+        // of blocking the drain for the full timeout.
+        let read_timeout_ms = self.config.timeout_ms.min(1_000);
+        stream
+            .set_read_timeout(Some(Duration::from_millis(read_timeout_ms)))
+            .map_err(io_err)?;
+        stream
+            .set_write_timeout(Some(Duration::from_millis(self.config.timeout_ms)))
+            .map_err(io_err)?;
+        // Accepted sockets inherit the listener's non-blocking mode (Windows
+        // and Unix); connection threads use blocking I/O with timeouts.
+        stream.set_nonblocking(false).map_err(io_err)?;
+        stream.set_nodelay(true).map_err(io_err)?;
+        let control = stream.try_clone().map_err(io_err)?;
+        let handler = self.handler.clone();
+        let shutdown = self.shutdown.clone();
+        let idle_timeout = Duration::from_millis(self.config.timeout_ms);
+        let handle = std::thread::Builder::new()
+            .name("reclaim-connection".into())
+            .spawn(move || {
+                let mut connection = Connection(stream);
+                let _ = handle_connection(&mut connection.0, handler, shutdown, idle_timeout);
+            })
+            .map_err(|e| ReclaimError::Transport(format!("starting connection thread: {e}")))?;
+        Ok(ConnectionThread { handle, control })
+    }
+}
+
+/// A served connection. The server keeps a second handle of the socket for its
+/// shutdown, so dropping the stream alone would leave the peer waiting. This
+/// tells the peer that the connection is over, also when a handler panics.
+struct Connection(TcpStream);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Write);
+    }
+}
+
+/// Reader for one frame of a connection. The socket's read timeout is only
+/// the interval at which an idle connection looks at the shutdown flag, so a
+/// pause inside a frame is waited out until `idle_timeout` has passed without
+/// a byte.
+struct FrameReader<'a> {
+    stream: &'a mut TcpStream,
+    shutdown: &'a AtomicBool,
+    idle_timeout: Duration,
+    started: bool,
+}
+
+impl Read for FrameReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let waiting_since = Instant::now();
+        loop {
+            match self.stream.read(buf) {
+                Ok(n) => {
+                    self.started |= n > 0;
+                    return Ok(n);
+                }
+                Err(e)
+                    if is_timeout(&e)
+                        && self.started
+                        && !self.shutdown.load(Ordering::SeqCst)
+                        && waiting_since.elapsed() < self.idle_timeout => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
 }
 
 fn handle_connection(
-    mut stream: TcpStream,
+    stream: &mut TcpStream,
     handler: RequestHandler,
     shutdown: Arc<AtomicBool>,
     idle_timeout: Duration,
@@ -640,7 +715,13 @@ fn handle_connection(
         if shutdown.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let msg = match WireMessage::decode(&mut stream) {
+        let decoded = WireMessage::decode(&mut FrameReader {
+            stream: &mut *stream,
+            shutdown: &shutdown,
+            idle_timeout,
+            started: false,
+        });
+        let msg = match decoded {
             Ok(Some(m)) => m,
             Ok(None) => return Ok(()), // peer closed cleanly
             Err(e) => {

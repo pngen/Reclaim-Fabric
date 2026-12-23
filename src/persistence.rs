@@ -670,33 +670,95 @@ impl Store {
 
     pub fn add_replica(&self, r: &Replica) -> Result<()> {
         validate_replica_descriptor(r)?;
-        let generation = sql_u64("replica generation", r.generation)?;
-        let size = sql_u64("replica size", r.size)?;
         let conn = self
             .conn
             .lock()
             .map_err(|_| ReclaimError::Internal("store lock poisoned".into()))?;
-        conn.execute(
-            "INSERT INTO replicas (replica_id, object_id, generation, backend, key, kind, size,
-                content_hash, created_at_ms, verified_at_ms, valid, owner_node)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            rusqlite::params![
-                r.replica_id.to_string(),
-                r.object_id.to_string(),
-                generation,
-                r.location.backend,
-                r.location.key,
-                r.location.kind.as_str(),
-                size,
-                r.content_hash.to_string(),
-                r.created_at_ms,
-                r.verified_at_ms,
-                r.valid as i64,
-                r.owner_node,
-            ],
-        )
-        .map_err(map_sqlite)?;
-        Ok(())
+        insert_replica_row(&conn, r)
+    }
+
+    /// Replace one replica of an object by another, together with the dedup
+    /// references, the object row, and the audit entry, in one transaction.
+    /// Separate writes would let a crash leave the object without any replica.
+    ///
+    /// Returns true when the old payload lost its last reference; the caller
+    /// then owns its physical deletion.
+    pub fn swap_replica_with_audit(
+        &self,
+        old: &Replica,
+        new: &Replica,
+        obj: &ReclaimObject,
+        audit: &AuditEntry,
+    ) -> Result<bool> {
+        obj.validate()?;
+        validate_object_audit(obj, audit)?;
+        validate_replica_descriptor(new)?;
+        if old.object_id != obj.id
+            || new.object_id != obj.id
+            || old.generation != obj.generation
+            || new.generation != obj.generation
+        {
+            return Err(ReclaimError::InvalidArgument(format!(
+                "replicas {} and {} do not both belong to object {} generation {}",
+                old.replica_id, new.replica_id, obj.id, obj.generation
+            )));
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| ReclaimError::Internal("store lock poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite)?;
+        let same_payload =
+            old.content_hash == new.content_hash && old.location.backend == new.location.backend;
+        let mut old_payload_unreferenced = false;
+        if !same_payload {
+            let known = tx
+                .query_row(
+                    "SELECT 1 FROM dedup WHERE content_hash=?1 AND backend=?2",
+                    rusqlite::params![new.content_hash.to_string(), new.location.backend],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(map_sqlite)?
+                .is_some();
+            if known {
+                acquire_dedup_ref(&tx, &new.content_hash, &new.location.backend)?;
+            } else {
+                insert_dedup_row(
+                    &tx,
+                    &DedupEntry {
+                        content_hash: new.content_hash,
+                        backend: new.location.backend.clone(),
+                        key: new.location.key.clone(),
+                        ref_count: 1,
+                        payload_size: new.size,
+                    },
+                )?;
+            }
+            if old.content_hash != ContentHash::empty() {
+                old_payload_unreferenced =
+                    release_dedup_ref(&tx, &old.content_hash, &old.location.backend)?;
+            }
+        }
+        let changed = tx
+            .execute(
+                "DELETE FROM replicas WHERE replica_id=?1",
+                [old.replica_id.to_string()],
+            )
+            .map_err(map_sqlite)?;
+        if changed != 1 {
+            return Err(ReclaimError::NotFound(format!(
+                "replica {}",
+                old.replica_id
+            )));
+        }
+        insert_replica_row(&tx, new)?;
+        update_object_row(&tx, obj)?;
+        insert_audit_row(&tx, audit)?;
+        tx.commit().map_err(map_sqlite)?;
+        Ok(old_payload_unreferenced)
     }
 
     pub fn update_replica(&self, r: &Replica) -> Result<()> {
@@ -993,24 +1055,11 @@ impl Store {
     // ------------------------------------------------------------------
 
     pub fn insert_dedup(&self, entry: &DedupEntry) -> Result<()> {
-        validate_dedup_entry(entry)?;
         let conn = self
             .conn
             .lock()
             .map_err(|_| ReclaimError::Internal("store lock poisoned".into()))?;
-        conn.execute(
-            "INSERT INTO dedup (content_hash, backend, storage_key, ref_count, payload_size)
-             VALUES (?1,?2,?3,?4,?5)",
-            rusqlite::params![
-                entry.content_hash.to_string(),
-                entry.backend,
-                entry.key,
-                sql_u64("dedup ref_count", entry.ref_count)?,
-                sql_u64("dedup payload_size", entry.payload_size)?,
-            ],
-        )
-        .map_err(map_sqlite)?;
-        Ok(())
+        insert_dedup_row(&conn, entry)
     }
 
     /// Insert or overwrite a dedup entry (used by recovery to repair ref
@@ -1102,30 +1151,7 @@ impl Store {
             .conn
             .lock()
             .map_err(|_| ReclaimError::Internal("store lock poisoned".into()))?;
-        let n = conn
-            .execute(
-                "UPDATE dedup SET ref_count = ref_count + 1
-                 WHERE content_hash=?1 AND backend=?2 AND ref_count >= 1 AND ref_count < ?3",
-                rusqlite::params![hash.to_string(), backend, i64::MAX],
-            )
-            .map_err(map_sqlite)?;
-        if n == 0 {
-            let current: Option<i64> = conn
-                .query_row(
-                    "SELECT ref_count FROM dedup WHERE content_hash=?1 AND backend=?2",
-                    rusqlite::params![hash.to_string(), backend],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(map_sqlite)?;
-            return Err(ReclaimError::Dedup(match current {
-                None => format!("no dedup entry for {hash} on {backend}"),
-                Some(v) => format!(
-                    "cannot acquire dedup entry {hash} on {backend}: invalid or overflowing ref_count {v}"
-                ),
-            }));
-        }
-        Ok(())
+        acquire_dedup_ref(&conn, hash, backend)
     }
 
     /// Atomically decrement a dedup ref count; returns true when it hit zero
@@ -1141,51 +1167,9 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite)?;
-        let rc: Option<i64> = tx
-            .query_row(
-                "SELECT ref_count FROM dedup WHERE content_hash=?1 AND backend=?2",
-                rusqlite::params![hash.to_string(), backend],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(map_sqlite)?;
-        let rc = rc.ok_or_else(|| {
-            ReclaimError::Dedup(format!("no dedup entry for {hash} on {backend}"))
-        })?;
-        if rc <= 0 {
-            return Err(ReclaimError::Dedup(format!(
-                "release with zero refs for {hash}"
-            )));
-        }
-        if rc == 1 {
-            let changed = tx
-                .execute(
-                    "DELETE FROM dedup WHERE content_hash=?1 AND backend=?2",
-                    rusqlite::params![hash.to_string(), backend],
-                )
-                .map_err(map_sqlite)?;
-            if changed != 1 {
-                return Err(ReclaimError::Dedup(format!(
-                    "dedup entry {hash} on {backend} changed during release"
-                )));
-            }
-            tx.commit().map_err(map_sqlite)?;
-            Ok(true)
-        } else {
-            let changed = tx
-                .execute(
-                    "UPDATE dedup SET ref_count = ref_count - 1 WHERE content_hash=?1 AND backend=?2 AND ref_count=?3",
-                    rusqlite::params![hash.to_string(), backend, rc],
-                )
-                .map_err(map_sqlite)?;
-            if changed != 1 {
-                return Err(ReclaimError::Dedup(format!(
-                    "dedup entry {hash} on {backend} changed during release"
-                )));
-            }
-            tx.commit().map_err(map_sqlite)?;
-            Ok(false)
-        }
+        let last = release_dedup_ref(&tx, hash, backend)?;
+        tx.commit().map_err(map_sqlite)?;
+        Ok(last)
     }
 
     /// Remove an unreferenced/corrupt derived dedup row during reconciliation.
@@ -2312,6 +2296,112 @@ fn validate_object_audit(obj: &ReclaimObject, audit: &AuditEntry) -> Result<()> 
         }
     }
     Ok(())
+}
+
+fn insert_replica_row(conn: &Connection, r: &Replica) -> Result<()> {
+    conn.execute(
+        "INSERT INTO replicas (replica_id, object_id, generation, backend, key, kind, size,
+            content_hash, created_at_ms, verified_at_ms, valid, owner_node)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        rusqlite::params![
+            r.replica_id.to_string(),
+            r.object_id.to_string(),
+            sql_u64("replica generation", r.generation)?,
+            r.location.backend,
+            r.location.key,
+            r.location.kind.as_str(),
+            sql_u64("replica size", r.size)?,
+            r.content_hash.to_string(),
+            r.created_at_ms,
+            r.verified_at_ms,
+            r.valid as i64,
+            r.owner_node,
+        ],
+    )
+    .map_err(map_sqlite)?;
+    Ok(())
+}
+
+fn insert_dedup_row(conn: &Connection, entry: &DedupEntry) -> Result<()> {
+    validate_dedup_entry(entry)?;
+    conn.execute(
+        "INSERT INTO dedup (content_hash, backend, storage_key, ref_count, payload_size)
+         VALUES (?1,?2,?3,?4,?5)",
+        rusqlite::params![
+            entry.content_hash.to_string(),
+            entry.backend,
+            entry.key,
+            sql_u64("dedup ref_count", entry.ref_count)?,
+            sql_u64("dedup payload_size", entry.payload_size)?,
+        ],
+    )
+    .map_err(map_sqlite)?;
+    Ok(())
+}
+
+fn acquire_dedup_ref(conn: &Connection, hash: &ContentHash, backend: &str) -> Result<()> {
+    let n = conn
+        .execute(
+            "UPDATE dedup SET ref_count = ref_count + 1
+             WHERE content_hash=?1 AND backend=?2 AND ref_count >= 1 AND ref_count < ?3",
+            rusqlite::params![hash.to_string(), backend, i64::MAX],
+        )
+        .map_err(map_sqlite)?;
+    if n == 0 {
+        let current: Option<i64> = conn
+            .query_row(
+                "SELECT ref_count FROM dedup WHERE content_hash=?1 AND backend=?2",
+                rusqlite::params![hash.to_string(), backend],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite)?;
+        return Err(ReclaimError::Dedup(match current {
+            None => format!("no dedup entry for {hash} on {backend}"),
+            Some(v) => format!(
+                "cannot acquire dedup entry {hash} on {backend}: invalid or overflowing ref_count {v}"
+            ),
+        }));
+    }
+    Ok(())
+}
+
+/// Release one reference inside the caller's write transaction. Returns true
+/// when it was the last one and the row is gone.
+fn release_dedup_ref(conn: &Connection, hash: &ContentHash, backend: &str) -> Result<bool> {
+    let rc: Option<i64> = conn
+        .query_row(
+            "SELECT ref_count FROM dedup WHERE content_hash=?1 AND backend=?2",
+            rusqlite::params![hash.to_string(), backend],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite)?;
+    let rc =
+        rc.ok_or_else(|| ReclaimError::Dedup(format!("no dedup entry for {hash} on {backend}")))?;
+    if rc <= 0 {
+        return Err(ReclaimError::Dedup(format!(
+            "release with zero refs for {hash}"
+        )));
+    }
+    let changed = if rc == 1 {
+        conn.execute(
+            "DELETE FROM dedup WHERE content_hash=?1 AND backend=?2",
+            rusqlite::params![hash.to_string(), backend],
+        )
+    } else {
+        conn.execute(
+            "UPDATE dedup SET ref_count = ref_count - 1 WHERE content_hash=?1 AND backend=?2 AND ref_count=?3",
+            rusqlite::params![hash.to_string(), backend, rc],
+        )
+    }
+    .map_err(map_sqlite)?;
+    if changed != 1 {
+        return Err(ReclaimError::Dedup(format!(
+            "dedup entry {hash} on {backend} changed during release"
+        )));
+    }
+    Ok(rc == 1)
 }
 
 fn insert_object_row(conn: &Connection, obj: &ReclaimObject) -> Result<()> {

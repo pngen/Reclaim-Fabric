@@ -8,9 +8,14 @@
 //! - `RESERVED` / `VALIDATED`: nothing physical happened (or may not have);
 //!   roll the object back to its prior state.
 //! - `PHYSICAL_STARTED`: ambiguous; ask physical truth for the durable
-//!   last-owner plan. An empty plan is safely rolled back.
+//!   last-owner plan. An empty plan is safely rolled back. A plan that was
+//!   carried out in part cannot be rolled back, so the coordinator finishes it.
 //! - `PHYSICAL_DONE`: reconcile the durable physical plan; an empty plan is a
 //!   completed shared-reference-only release and commits.
+//!
+//! An attempt whose payloads are on a node that is not reachable is deferred:
+//! its journal stays open, its object stays RECLAIM_PENDING, and the attempt
+//! is reconciled when the node is back.
 //!
 //! Fail closed: anything unverifiable is never treated as reclaimed.
 
@@ -190,12 +195,26 @@ fn validate_physical_subset(
     Ok(())
 }
 
+/// What the backends say about the planned deletions of one attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhysicalTruth {
+    /// The payloads still exist; the reclaim never happened.
+    Present,
+    /// The payloads are gone; the reclaim happened.
+    Gone,
+    /// A node that hosts them cannot be asked now (with the reason).
+    Unavailable(String),
+}
+
 /// Report of a reconciliation run.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RecoveryReport {
     pub reconciled_attempts: u64,
     pub committed: Vec<Uuid>,
     pub rolled_back: Vec<Uuid>,
+    /// Attempts that wait for a node, with the reason. Not an error.
+    #[serde(default)]
+    pub deferred: Vec<String>,
     pub abandoned_reservations: u64,
     pub dedup_repairs: Vec<String>,
     pub lineage_ok: bool,
@@ -212,23 +231,46 @@ pub fn reconcile_store(
     now_ms: i64,
     physical_state: &dyn Fn(&Value) -> Result<bool>,
 ) -> Result<RecoveryReport> {
+    reconcile_store_with(store, now_ms, &|payload| {
+        Ok(if physical_state(payload)? {
+            PhysicalTruth::Present
+        } else {
+            PhysicalTruth::Gone
+        })
+    })
+}
+
+/// `reconcile_store` for callers that can tell a payload that is gone from
+/// one that cannot be asked for right now.
+pub fn reconcile_store_with(
+    store: &Store,
+    now_ms: i64,
+    physical_state: &dyn Fn(&Value) -> Result<PhysicalTruth>,
+) -> Result<RecoveryReport> {
     let mut report = RecoveryReport {
         reconciled_attempts: 0,
         committed: Vec::new(),
         rolled_back: Vec::new(),
+        deferred: Vec::new(),
         abandoned_reservations: 0,
         dedup_repairs: Vec::new(),
         lineage_ok: true,
         errors: Vec::new(),
     };
+    let open = store.list_open_journal()?;
+
+    // --- 0. Undo object creations that never finished ----------------------
+    let mut unpublished = drop_unpublished_replicas(store, &open)?;
 
     // --- 1. Reconcile open journal entries ---------------------------------
-    let open = store.list_open_journal()?;
     for entry in open {
         report.reconciled_attempts += 1;
         match reconcile_entry(store, now_ms, &entry, physical_state) {
             Ok(ReconcileOutcome::Committed) => report.committed.push(entry.attempt_id),
             Ok(ReconcileOutcome::RolledBack) => report.rolled_back.push(entry.attempt_id),
+            Ok(ReconcileOutcome::Deferred(reason)) => report
+                .deferred
+                .push(format!("attempt {}: {reason}", entry.attempt_id)),
             Ok(ReconcileOutcome::Failed) => {
                 report.errors.push(format!(
                     "attempt {} could not be reconciled safely",
@@ -297,7 +339,8 @@ pub fn reconcile_store(
     }
 
     // --- 3. Recompute and repair dedup reference counts -------------------
-    report.dedup_repairs = repair_dedup_counts(store)?;
+    unpublished.append(&mut repair_dedup_counts(store)?);
+    report.dedup_repairs = unpublished;
 
     // --- 4. Lineage validation ---------------------------------------------
     match store.lineage_graph()?.validate() {
@@ -311,9 +354,42 @@ pub fn reconcile_store(
     Ok(report)
 }
 
+/// Remove the replica rows of objects that were never published.
+///
+/// Creation stores the payload and its replica rows first and then publishes
+/// the object row together with its audit entries in one transaction. A crash
+/// in between leaves replicas of an object that no caller ever saw. An object
+/// that did exist has audit entries or a journal; its replicas are kept, and
+/// `repair_dedup_counts` reports the missing object row.
+fn drop_unpublished_replicas(store: &Store, open: &[JournalEntry]) -> Result<Vec<String>> {
+    let published: std::collections::HashSet<Uuid> = store
+        .list_objects()?
+        .into_iter()
+        .map(|object| object.id)
+        .chain(open.iter().map(|entry| entry.object_id))
+        .collect();
+    let mut dropped = Vec::new();
+    for replica in store.all_replicas()? {
+        if published.contains(&replica.object_id)
+            || !store
+                .replay_audit(Some(&replica.object_id), None, 1)?
+                .is_empty()
+        {
+            continue;
+        }
+        store.delete_replica(&replica.replica_id)?;
+        dropped.push(format!(
+            "removed replica {} of object {}, whose creation never finished",
+            replica.replica_id, replica.object_id
+        ));
+    }
+    Ok(dropped)
+}
+
 enum ReconcileOutcome {
     Committed,
     RolledBack,
+    Deferred(String),
     Failed,
 }
 
@@ -321,7 +397,7 @@ fn reconcile_entry(
     store: &Store,
     now_ms: i64,
     entry: &JournalEntry,
-    physical_state: &dyn Fn(&Value) -> Result<bool>,
+    physical_state: &dyn Fn(&Value) -> Result<PhysicalTruth>,
 ) -> Result<ReconcileOutcome> {
     let mut compatible_payload = entry.payload.clone();
     let is_pre_physical = matches!(
@@ -388,14 +464,13 @@ fn reconcile_entry(
                 };
             }
             // Ask physical truth: does the payload still exist?
-            let exists = physical_state(&entry.payload)?;
-            if exists {
+            match physical_state(&entry.payload)? {
                 // Payload is still there: commit nothing, roll back metadata.
-                rollback(store, now_ms, entry, &parsed)
-            } else {
+                PhysicalTruth::Present => rollback(store, now_ms, entry, &parsed),
                 // Payload is gone: the physical reclaim happened; commit the
                 // metadata to match reality.
-                commit_after_crash(store, now_ms, entry, &parsed)
+                PhysicalTruth::Gone => commit_after_crash(store, now_ms, entry, &parsed),
+                PhysicalTruth::Unavailable(reason) => Ok(ReconcileOutcome::Deferred(reason)),
             }
         }
     }

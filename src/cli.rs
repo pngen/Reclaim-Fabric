@@ -886,13 +886,34 @@ fn run_coordinator(args: &CoordinatorStartArgs) -> Result<()> {
 
     // Block until signal/transport shutdown, but also notice an unexpected
     // server exit so a listener failure cannot strand the foreground process.
+    // A coordinator that lost its store to another one can only reject
+    // requests, so it ends as well. Nodes that stopped sending heartbeats are
+    // retired here; otherwise their pressure and backends would count forever.
+    let retire_interval = std::time::Duration::from_secs(5);
+    let mut retired_at = std::time::Instant::now();
+    let mut authority_lost = false;
     loop {
         match stop_rx.recv_timeout(std::time::Duration::from_millis(100)) {
             Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
+        // Read first: a reclaim that ends the coordinator requests the shutdown
+        // before it gives up the authority.
+        let lost = coordinator.authority_lost();
         if coordinator.shutdown_requested() || serve_handle.is_finished() {
             break;
+        }
+        if lost {
+            authority_lost = true;
+            break;
+        }
+        if retired_at.elapsed() >= retire_interval {
+            retired_at = std::time::Instant::now();
+            match coordinator.retire_stale_nodes() {
+                Ok(retired) if !retired.is_empty() => log::warn!("retired nodes: {retired:?}"),
+                Ok(_) => {}
+                Err(e) => log::warn!("retiring nodes failed: {e}"),
+            }
         }
     }
     server_arc.request_shutdown();
@@ -901,6 +922,13 @@ fn run_coordinator(args: &CoordinatorStartArgs) -> Result<()> {
         .join()
         .map_err(|_| ReclaimError::Internal("coordinator server thread panicked".into()))
         .and_then(|result| result);
+    if authority_lost {
+        serve_result?;
+        return Err(ReclaimError::ReservationConflict(format!(
+            "another coordinator took over the store {}",
+            args.store
+        )));
+    }
     // Perform both cleanup operations even when serving failed.  In
     // particular, a cleanly-owned store claim must not be left live because a
     // listener returned an error.
